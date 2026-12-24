@@ -5197,8 +5197,8 @@ fn one_card_reveal_gates_its_body_on_the_chosen_name() {
     }
 }
 
-// CR 201.4a: Mise's name choice is restricted. The other printed cards reveal
-// another player's card. All stay visibly unsupported.
+// CR 201.4a: Mise's name choice is restricted. The other printed cards have a
+// target player or opponent reveal the card. All stay visibly unsupported.
 #[test]
 fn one_card_reveal_refuses_printed_cards_outside_the_proof() {
     for (name, types, text) in [
