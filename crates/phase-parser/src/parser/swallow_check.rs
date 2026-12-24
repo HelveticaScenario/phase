@@ -9201,16 +9201,17 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         // also fire a phrase-bearing detector; those records are filtered out below, so a
         // card carrying both is fine.
         //
-        // `DamageSubjectConjunction` and `ActivateOnlyDuring` have no firing witness:
-        // their former cards now fail closed. See the deliberately-absent notes on
-        // the expected set.
+        // `ActivateOnlyDuring` has no firing witness: its former card now fails
+        // closed. `DamageSubjectConjunction` still fires on printed cards (Flame Wave,
+        // Lavalanche) but has no fixture here: its former fixture, Disorder, now fails
+        // closed. Both are pinned by direct tests. See the notes on the expected set.
         //
         // The `Duration_UntilEndOfTurn` fixture is Savage Punch, not the former Dragon Egg
         // fixture: Dragon Egg's token grant now carries its duration in the AST (CR 602.1a
         // + CR 611.2a), so it no longer fires this detector and cannot reach it. The set
         // below stays at eight — a detector that stops firing here needs a different corpus
-        // card. The set shrinks only when no corpus card fires the detector any more, and
-        // then a direct test must pin it (see the notes on the expected set).
+        // card. `ActivateOnlyDuring` left the set because no corpus card fires it any
+        // more, and a direct test pins it instead (see the notes on the expected set).
         //
         // The `Duration_NextTurn` fixture is Teferi's Reproach, not the former Perch
         // Protection fixture: Perch Protection's ", and until your next turn, …" conjunct
