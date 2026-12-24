@@ -9146,7 +9146,7 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         );
     }
 
-    /// The nine detector labels that pass `None` and are measured present in the phase-base
+    /// The eight detector labels that pass `None` and are measured present in the phase-base
     /// corpus. `ActivateLimit`, `ModalDynamicMaxDropped`, `CombatHistoryRelation` and
     /// `CastManaSourceQualifier` are deliberately absent: none has a corpus warning.
     /// Every printed `CombatHistoryRelation` clause is represented or fails closed,
@@ -9164,9 +9164,13 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
     // former corpus witness (Disorder) now fails closed with no unit for the
     // detector to fire on. The detector grammar itself stays pinned by the
     // `damage_subject_conjunction_detector_*` unit tests below.
+    //
+    // `ActivateOnlyDuring` is deliberately absent too: its only corpus witness
+    // (Dementia Sliver) now declares its unbound "If that card has the chosen name"
+    // guard as `Effect::Unimplemented`, which suppresses the unit. The detector stays
+    // pinned by `activate_only_during_fires_when_no_constraint_is_typed` below.
     const EXPECTED_NON_PHRASE: &[&str] = &[
         "APNAP",
-        "ActivateOnlyDuring",
         "CombatPairingRelation",
         "Duration_NextTurn",
         "Duration_ThisTurn",
@@ -9187,7 +9191,7 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
     /// A detector with no gap axis wired at its push site passes `None`.
     ///
     /// The reach guard is a SET EQUALITY, not a count and not `!is_empty()`. An
-    /// `assert!(!observed.is_empty())` here would be satisfied by eight of the nine
+    /// `assert!(!observed.is_empty())` here would be satisfied by seven of the eight
     /// ceasing to fire, which is the "guarded assertion satisfied by the guarded paths
     /// ceasing to fire" shape this suite has shipped before. This is red the moment any
     /// one of them stops.
@@ -9197,18 +9201,16 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         // also fire a phrase-bearing detector; those records are filtered out below, so a
         // card carrying both is fine.
         //
-        // NOTE (merge): the set below stays at nine rather than main's ten:
-        // this branch's `try_parse_damage` compound-connector guard fails
-        // conjunction-tailed damage closed (Burns/Disorder class), so
-        // `DamageSubjectConjunction` has no firing witness while the guard
-        // stands. See the deliberately-absent note on the expected set.
+        // `DamageSubjectConjunction` and `ActivateOnlyDuring` have no firing witness:
+        // their former cards now fail closed. See the deliberately-absent notes on
+        // the expected set.
         //
         // The `Duration_UntilEndOfTurn` fixture is Savage Punch, not the former Dragon Egg
         // fixture: Dragon Egg's token grant now carries its duration in the AST (CR 602.1a
         // + CR 611.2a), so it no longer fires this detector and cannot reach it. The set
-        // below stays at nine — a detector that stops firing here needs a different corpus
-        // card, never a shrunken set (the `DamageSubjectConjunction` removal above is
-        // the branch's guard stance, not a stop-firing: see its note).
+        // below stays at eight — a detector that stops firing here needs a different corpus
+        // card. The set shrinks only when no corpus card fires the detector any more, and
+        // then a direct test must pin it (see the notes on the expected set).
         //
         // The `Duration_NextTurn` fixture is Teferi's Reproach, not the former Perch
         // Protection fixture: Perch Protection's ", and until your next turn, …" conjunct
@@ -9216,7 +9218,6 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         // detector.
         let fixtures: &[(&str, &str, &[&str])] = &[
             ("Protection Racket", "At the beginning of your upkeep, repeat the following process for each opponent in turn order. Reveal the top card of your library. That player may pay life equal to that card's mana value. If they do, exile that card. Otherwise, put it into your hand.", &["Enchantment"]),
-            ("Dementia Sliver", "All Slivers have \"{T}: Choose a card name. Target opponent reveals a card at random from their hand. If that card has the chosen name, that player discards it. Activate only during your turn.\"", &["Creature"]),
             ("Teferi's Reproach", "Choose target opponent. Until that player's next turn, they gain protection from everything and their life total can't change. All nonland permanents they control phase out. (While they're phased out, they're treated as though they don't exist. They phase in before that player untaps during their next untap step.)\nExile Teferi's Reproach.", &["Instant"]),
             ("Jandor's Ring", "{2}, {T}, Discard the last card you drew this turn: Draw a card.", &["Artifact"]),
             ("Savage Punch", "Target creature you control fights target creature you don't control.\nFerocious — The creature you control gets +2/+2 until end of turn before it fights if you control a creature with power 4 or greater.", &["Sorcery"]),
@@ -9252,7 +9253,7 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
                 .iter()
                 .map(|d| (*d).to_string())
                 .collect::<BTreeSet<_>>(),
-            "observed non-phrase detector set differs from the corpus-measured nine; \
+            "observed non-phrase detector set differs from the corpus-measured eight; \
              observed = {observed:?}"
         );
 
@@ -16902,6 +16903,40 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
         }
     }
 
+    /// POSITIVE (b): CR 602.5b. With no typed constraint the detector fires, and it wires
+    /// no gap axis. Called directly because no corpus card reaches it.
+    #[test]
+    fn activate_only_during_fires_when_no_constraint_is_typed() {
+        let original = "Activate only during your turn.";
+        let detect = |parsed: &crate::parser::oracle::ParsedAbilities| {
+            let mut diagnostics = Vec::new();
+            super::detect_activate_only_during(
+                &original.to_lowercase(),
+                original,
+                parsed,
+                &mut diagnostics,
+            );
+            diagnostics
+        };
+
+        let mut parsed = repeat_for_without_activation_limit_abilities();
+        let fired = detect(&parsed);
+        assert!(
+            matches!(
+                fired.as_slice(),
+                [OracleDiagnostic::SwallowedClause { detector, .. }]
+                    if detector == "ActivateOnlyDuring"
+            ),
+            "{fired:?}"
+        );
+        assert!(fired[0].gap().is_none(), "{fired:?}");
+
+        parsed.abilities[0]
+            .activation_restrictions
+            .push(crate::types::ability::ActivationRestriction::DuringYourTurn);
+        assert!(detect(&parsed).is_empty());
+    }
+
     /// The OTHER half of the `ActivateOnlyDuring` input space, pinned to what the parser
     /// ACTUALLY does — which is not what it looks like from the detector alone.
     ///
@@ -16919,9 +16954,10 @@ this spell's mana cost.\nDestroy target attacking creature without flying.",
     ///
     /// CONSEQUENCE WORTH KNOWING (filed, not claimed): both reachable input classes for
     /// this detector are silent — a TYPED window supplies evidence, and an UNTYPEABLE one
-    /// self-suppresses via `Unimplemented`. Whether `ActivateOnlyDuring` can fire on ANY
-    /// real card is therefore an open question requiring a corpus scan; it may be a
-    /// zero-hit detector. Not asserted here, because I have not computed that count.
+    /// self-suppresses via `Unimplemented`. A corpus scan answers whether any real card
+    /// still fires it: Dementia Sliver was the only one, and its unit now declares an
+    /// `Unimplemented`, so this is a zero-hit detector. Its positive arm is pinned by
+    /// `activate_only_during_fires_when_no_constraint_is_typed`.
     #[test]
     fn untypeable_activation_window_is_an_honest_unimplemented_not_a_silent_swallow() {
         let parsed = parse_named(

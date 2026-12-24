@@ -62167,7 +62167,7 @@ mod tests {
 
     // CR 608.2c + CR 701.20a: an earlier disclosure is synthetic. Neither
     // Denied! nor Blood Oath includes that extra instruction.
-    fn resolve_whole_hand_after_prior_reveal(
+    fn resolve_hand_reveal_after_prior_reveal(
         state: &mut GameState,
         reveal: &ResolvedAbility,
         prior: ObjectId,
@@ -62236,7 +62236,7 @@ mod tests {
             .as_deref_mut()
             .unwrap();
         reveal.set_unpinned_targets(vec![TargetRef::Object(spell)]);
-        resolve_whole_hand_after_prior_reveal(&mut state, reveal, prior, &[]);
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[]);
         let miss = create_object(
             &mut state,
             CardId(3),
@@ -62244,7 +62244,40 @@ mod tests {
             "Forest".into(),
             Zone::Hand,
         );
-        resolve_whole_hand_after_prior_reveal(&mut state, reveal, prior, &[miss]);
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[miss]);
+    }
+
+    // CR 608.2c + CR 701.20a: a card revealed at random is the whole result of
+    // that reveal, and an empty hand's result is empty. Neither reads the
+    // earlier disclosure, which is synthetic: Cursed Scroll has just one.
+    #[test]
+    fn random_hand_reveal_replaces_prior_members_even_when_empty() {
+        let parsed = crate::parser::oracle::parse_oracle_text(
+            "{3}, {T}: Choose a card name, then reveal a card at random from your hand. If that card has the chosen name, this artifact deals 2 damage to any target.",
+            "Cursed Scroll", &[], &["Artifact".into()], &[],
+        );
+        let mut state = GameState::new_two_player(42);
+        let prior = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(1),
+            "Lightning Bolt".into(),
+            Zone::Hand,
+        );
+        let root = build_resolved_from_def(&parsed.abilities[0], ObjectId(0), PlayerId(0));
+        let reveal = root.sub_ability.as_deref().unwrap();
+        assert!(
+            matches!(&reveal.effect, Effect::RevealHand { selection, count: Some(_), .. } if selection.is_random())
+        );
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[]);
+        let miss = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Forest".into(),
+            Zone::Hand,
+        );
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[miss]);
     }
 
     // CR 608.2f: any combined publication belongs to the clause, so a seat's
@@ -62306,7 +62339,7 @@ mod tests {
             panic!("Blood Oath damage")
         };
         let amount = |state: &GameState| resolve_quantity_with_targets(state, amount, damage);
-        resolve_whole_hand_after_prior_reveal(&mut state, reveal, prior, &[]);
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[]);
         assert_eq!(amount(&state), 0);
 
         // CR 400.7 + CR 701.20b: both cards just returned from the battlefield
@@ -62337,7 +62370,7 @@ mod tests {
         move_to_zone(&mut state, bear, Zone::Hand, &mut Vec::new());
         assert!(state.lki_cache.contains_key(&bear));
         state.objects.get_mut(&bear).unwrap().card_types.core_types = vec![CoreType::Creature];
-        resolve_whole_hand_after_prior_reveal(&mut state, reveal, prior, &[land, bear]);
+        resolve_hand_reveal_after_prior_reveal(&mut state, reveal, prior, &[land, bear]);
         assert_eq!(amount(&state), 3);
         let set = state.chain_tracked_set_id.unwrap();
         let wire = serde_json::to_value(PersistedGameState::capture(state.clone())).unwrap();

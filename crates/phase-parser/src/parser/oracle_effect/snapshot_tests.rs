@@ -5109,6 +5109,141 @@ fn chosen_name_reveal_refuses_unbound_guards() {
     }
 }
 
+// SHAPE — CR 608.2c + CR 608.2d + CR 701.20a: the gate governs the first body
+// instruction, and a second body instruction continues it.
+#[test]
+fn one_card_reveal_gates_its_body_on_the_chosen_name() {
+    for (name, types, text) in [
+        ("Cursed Scroll", &["Artifact"], "{3}, {T}: Choose a card name, then reveal a card at random from your hand. If that card has the chosen name, this artifact deals 2 damage to any target."),
+        ("Magus of the Scroll", &["Creature"], "{3}, {T}: Choose a card name, then reveal a card at random from your hand. If that card has the chosen name, this creature deals 2 damage to any target."),
+        ("Diviner's Lockbox", &["Artifact"], "{1}, {T}: Choose a card name, then reveal the top card of your library. If that card has the chosen name, sacrifice this artifact and draw three cards. Activate only as a sorcery."),
+    ] {
+        let parsed = parse_card(text, name, &[], types);
+        assert!(
+            parsed.parse_warnings.is_empty(),
+            "{name}: {:?}",
+            parsed.parse_warnings
+        );
+        let root = &parsed.abilities[0];
+        assert!(!crate::parser::oracle::has_unimplemented(root), "{root:#?}");
+        let nodes: Vec<_> =
+            std::iter::successors(Some(root), |a| a.sub_ability.as_deref()).collect();
+        let [choice, reveal, gated, rest @ ..] = nodes.as_slice() else {
+            panic!("{root:#?}");
+        };
+        assert!(matches!(
+            &*choice.effect,
+            Effect::Choose {
+                choice_type: ChoiceType::CardName { .. },
+                persist: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&gated.condition, Some(AbilityCondition::QuantityCheck {
+            lhs: QuantityExpr::Ref { qty: QuantityRef::FilteredTrackedSetSize { filter, caused_by: None, destination: None } },
+            comparator: Comparator::GE, rhs: QuantityExpr::Fixed {value: 1},
+        }) if crate::types::ability::is_card_with_chosen_name(filter)),
+            "{root:#?}"
+        );
+        assert_eq!(nodes.iter().filter(|a| a.condition.is_some()).count(), 1);
+        if name == "Diviner's Lockbox" {
+            assert!(matches!(
+                &*reveal.effect,
+                Effect::RevealTop {
+                    player: TargetFilter::Controller,
+                    count: 1
+                }
+            ));
+            assert!(matches!(
+                &*gated.effect,
+                Effect::Sacrifice {
+                    target: TargetFilter::SelfRef,
+                    ..
+                }
+            ));
+            let [draw] = rest else {
+                panic!("{root:#?}");
+            };
+            assert!(matches!(
+                &*draw.effect,
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 3 },
+                    ..
+                }
+            ));
+            assert_eq!(draw.sub_link, SubAbilityLink::ContinuationStep);
+        } else {
+            assert!(matches!(
+                &*reveal.effect,
+                Effect::RevealHand {
+                    target: TargetFilter::Controller,
+                    count: Some(QuantityExpr::Fixed { value: 1 }),
+                    selection,
+                    reveal: true,
+                    ..
+                } if selection.is_random()
+            ));
+            assert!(matches!(
+                &*gated.effect,
+                Effect::DealDamage {
+                    amount: QuantityExpr::Fixed { value: 2 },
+                    target: TargetFilter::Any,
+                    ..
+                }
+            ));
+            assert!(rest.is_empty(), "{root:#?}");
+        }
+    }
+}
+
+// CR 201.4a: Mise's name choice is restricted. The other printed cards reveal
+// another player's card. All stay visibly unsupported.
+#[test]
+fn one_card_reveal_refuses_printed_cards_outside_the_proof() {
+    for (name, types, text) in [
+        ("Mise", &["Instant"], "Choose a nonland card name, then reveal the top card of your library. If that card has the chosen name, you draw three cards."),
+        ("Petra Sphinx", &["Creature"], "{T}: Target player chooses a card name, then reveals the top card of their library. If that card has the chosen name, that player puts it into their hand. If it doesn't, the player puts it into their graveyard."),
+        ("Vexing Arcanix", &["Artifact"], "{3}, {T}: Target player chooses a card name, then reveals the top card of their library. If that card has the chosen name, that player puts it into their hand. Otherwise, they put it into their graveyard and this artifact deals 2 damage to them."),
+        ("Dementia Sliver", &["Creature"], "All Slivers have \"{T}: Choose a card name. Target opponent reveals a card at random from their hand. If that card has the chosen name, that player discards it. Activate only during your turn.\""),
+    ] {
+        let parsed = parse_card(text, name, &[], types);
+        let ability = parsed
+            .abilities
+            .first()
+            .or_else(|| {
+                parsed.statics[0]
+                    .modifications
+                    .iter()
+                    .find_map(|modification| match modification {
+                        ContinuousModification::GrantAbility { definition } => {
+                            Some(definition.as_ref())
+                        }
+                        _ => None,
+                    })
+            })
+            .unwrap_or_else(|| panic!("{name}: {parsed:#?}"));
+        assert!(chain_effects(ability).iter().any(|e| matches!(e, Effect::Unimplemented { name, .. } if name == "reveal_outcome_unbound")), "{name}: {ability:#?}");
+    }
+}
+
+// Synthetic: these remove the choice from Diviner's Lockbox, separate its
+// reveal from the guard, reveal two cards, or make the reveal optional. No
+// printed card combines any of these with this guard.
+#[test]
+fn one_card_reveal_refuses_unbound_chosen_name_guards() {
+    for prefix in [
+        "Reveal the top card of your library.",
+        "Choose a card name, then reveal the top card of your library. Draw a card.",
+        "Choose a card name, then reveal the top two cards of your library.",
+        "Choose a card name. You may reveal the top card of your library.",
+    ] {
+        let text = format!("{prefix} If that card has the chosen name, draw three cards.");
+        let def = parse_effect_chain(&text, AbilityKind::Spell);
+        assert!(chain_effects(&def).iter().any(|e| matches!(e, Effect::Unimplemented { name, .. } if name == "reveal_outcome_unbound")), "{text}: {def:?}");
+    }
+}
+
 // Synthetic: no printed card has these broken chains. They remove or separate
 // the reveal in Vesuvan Drifter, Isolated Watchtower and Fisher's Talent to
 // check that the guard is refused, never resolved unconditionally.

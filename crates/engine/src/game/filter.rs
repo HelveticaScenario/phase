@@ -9882,14 +9882,11 @@ fn filter_inner_for_object(
                 triggering_object,
                 granting_object,
             );
-            source_ctx.chosen_attributes.iter().any(|a| match a {
-                ChosenAttribute::CardName(n) => {
-                    card_names_match(&obj.name, n)
-                        || obj
-                            .split_half_to_combine(obj.zone)
-                            .is_some_and(|half| card_names_match(&half.name, n))
-                }
-                _ => false,
+            chosen_card_name_matches(state, &source_ctx, |n| {
+                card_names_match(&obj.name, n)
+                    || obj
+                        .split_half_to_combine(obj.zone)
+                        .is_some_and(|half| card_names_match(&half.name, n))
             })
         }
         // CR 609.7a: "the chosen source" — match the ObjectId selected by
@@ -10277,10 +10274,7 @@ fn zone_change_filter_inner(
                 triggering_object,
                 ctx.granting_object,
             );
-            source_ctx.chosen_attributes.iter().any(|a| match a {
-                ChosenAttribute::CardName(n) => card_names_match(&record.name, n),
-                _ => false,
-            })
+            chosen_card_name_matches(state, &source_ctx, |n| card_names_match(&record.name, n))
         }
         // CR 607.2d + CR 603.10a + CR 400.7: the remembered object on the
         // leaves-the-battlefield look-back path. The candidate occurrence is the
@@ -12368,6 +12362,36 @@ fn source_context_from_filter<'a>(
         granting_object,
         ability_targets: None,
         last_created_set: None,
+    }
+}
+
+/// CR 201.2a: whether `is_named` accepts the chosen card name `source_ctx` refers to.
+///
+/// CR 113.7a + CR 608.2d: an ability resolves independently of its source. A
+/// token copy that has ceased to exist (CR 704.5d) has no object and no latched
+/// context to hold the name its own resolution announced, so that announcement
+/// is read.
+fn chosen_card_name_matches(
+    state: &GameState,
+    source_ctx: &SourceContext<'_>,
+    is_named: impl Fn(&str) -> bool,
+) -> bool {
+    let announced = state
+        .named_card_name_this_resolution
+        .as_deref()
+        .filter(|_| {
+            source_ctx.trigger_source.is_none()
+                && state.targeting_source_object(source_ctx.id).is_none()
+                && state
+                    .resolving_stack_entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.source_id == source_ctx.id)
+        });
+    match announced {
+        Some(name) => is_named(name),
+        None => source_ctx.chosen_attributes.iter().any(
+            |attribute| matches!(attribute, ChosenAttribute::CardName(name) if is_named(name)),
+        ),
     }
 }
 
@@ -27126,6 +27150,77 @@ mod tests {
             &TargetFilter::HasChosenName,
             source,
         ));
+    }
+
+    /// CR 113.7a + CR 608.2d + CR 704.5d: when a resolving ability's source has
+    /// ceased to exist, the name announced in that resolution is the chosen
+    /// name. A source that still exists keeps its own choice (CR 607.2d).
+    #[test]
+    fn has_chosen_name_reads_the_announced_name_only_for_a_ceased_source() {
+        fn matches(state: &GameState, object: ObjectId, source: ObjectId) -> bool {
+            let ctx = FilterContext::from_source(state, source);
+            let live =
+                super::matches_target_filter(state, object, &TargetFilter::HasChosenName, &ctx);
+            let record = state.objects[&object].snapshot_for_zone_change(
+                object,
+                Some(Zone::Battlefield),
+                Zone::Graveyard,
+            );
+            let recorded = matches_target_filter_on_zone_change_record(
+                state,
+                &record,
+                &TargetFilter::HasChosenName,
+                &ctx,
+            );
+            assert_eq!(live, recorded, "both arms read the same name");
+            live
+        }
+        fn carrier(source: ObjectId) -> StackEntry {
+            StackEntry {
+                id: source,
+                source_id: source,
+                controller: PlayerId(0),
+                kind: StackEntryKind::ActivatedAbility {
+                    source_id: source,
+                    ability: Box::new(ResolvedAbility::new(
+                        Effect::TargetOnly {
+                            target: TargetFilter::Any,
+                        },
+                        vec![],
+                        source,
+                        PlayerId(0),
+                    )),
+                },
+            }
+        }
+
+        let mut state = setup();
+        let live_source = add_creature(&mut state, PlayerId(0), "Magus of the Scroll");
+        let bolt = add_creature(&mut state, PlayerId(0), "Lightning Bolt");
+        let shock = add_creature(&mut state, PlayerId(0), "Shock");
+        let ceased = ObjectId(9_999);
+        assert!(!state.objects.contains_key(&ceased));
+        state.named_card_name_this_resolution = Some("Lightning Bolt".to_string());
+
+        state.resolving_stack_entry = Some(carrier(ceased));
+        assert!(matches(&state, bolt, ceased));
+        assert!(!matches(&state, shock, ceased));
+
+        // No resolution, or another source's: the announcement is not this one's.
+        state.resolving_stack_entry = None;
+        assert!(!matches(&state, bolt, ceased));
+        state.resolving_stack_entry = Some(carrier(live_source));
+        assert!(!matches(&state, bolt, ceased));
+
+        // The source exists: its own linked choice is the only authority.
+        state
+            .objects
+            .get_mut(&live_source)
+            .unwrap()
+            .chosen_attributes
+            .push(ChosenAttribute::CardName("Shock".to_string()));
+        assert!(matches(&state, shock, live_source));
+        assert!(!matches(&state, bolt, live_source));
     }
 
     /// CR 709.4a + CR 709.4d: a fused split spell on the stack has both halves'

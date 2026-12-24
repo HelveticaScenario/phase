@@ -55346,15 +55346,29 @@ struct LeadingRevealGuard {
 /// A recognized outcome check whose producer is not proven.
 struct UnboundRevealGuard;
 
-/// CR 608.2c + CR 701.20a: bind a leading "if … is revealed this way" to the
-/// reveal that produced it.
+/// CR 608.2c + CR 701.20a: bind a leading "if … is revealed this way" or "if
+/// that card has the chosen name" to the reveal that produced it.
 // Out of line to keep these values off the recursive parser's stack frame.
 #[inline(never)]
 fn leading_reveal_guard(
     text: &str,
     clauses: &[ClauseIr],
     hand_or_search: bool,
+    restricted_name: Option<&TypeFilter>,
 ) -> Result<Option<LeadingRevealGuard>, UnboundRevealGuard> {
+    if let Some((gate, body)) = conditions::revealed_card_chosen_name_guard(text) {
+        // CR 201.4a: a name choice restricted by a characteristic is not
+        // enforced, so its answer may be a name the player couldn't choose.
+        return if restricted_name.is_none() && named_single_reveal(clauses) {
+            Ok(Some(LeadingRevealGuard {
+                gate,
+                body,
+                named_hand: true,
+            }))
+        } else {
+            Err(UnboundRevealGuard)
+        };
+    }
     let adjacent = clauses.last().is_some_and(single_top_reveal);
     let guard = conditions::single_reveal_guard(text, |description| {
         if let Some(gate) = conditions::chosen_name_reveal_condition(description) {
@@ -55392,6 +55406,48 @@ fn leading_reveal_guard(
     }
 }
 
+/// CR 201.4 + CR 608.2d: the player must announce a card name while this
+/// instruction is applied.
+fn is_mandatory_card_name_choice(clause: &ClauseIr) -> bool {
+    is_plain_effect_clause(clause)
+        && clause.disposition.is_plain_emit()
+        && matches!(
+            clause.parsed.effect,
+            Effect::Choose {
+                choice_type: ChoiceType::CardName { .. },
+                persist: true,
+                ..
+            }
+        )
+}
+
+/// CR 608.2c + CR 608.2d + CR 701.20a: a name choice directly followed by the
+/// controller's mandatory reveal of one card, from the top of their library or
+/// from their hand.
+fn named_single_reveal(clauses: &[ClauseIr]) -> bool {
+    let [.., choice, reveal] = clauses else {
+        return false;
+    };
+    is_mandatory_card_name_choice(choice)
+        && is_plain_effect_clause(reveal)
+        && (single_top_reveal(reveal) || single_hand_reveal(reveal))
+}
+
+/// CR 701.20a: the controller publicly reveals one card from their hand.
+fn single_hand_reveal(clause: &ClauseIr) -> bool {
+    let effect = &clause.parsed.effect;
+    clause.disposition.is_plain_emit()
+        && matches!(
+            effect,
+            Effect::RevealHand {
+                count: Some(QuantityExpr::Fixed { value: 1 }),
+                ..
+            }
+        )
+        && crate::types::ability::public_hand_reveal_target(effect)
+            == Some(&TargetFilter::Controller)
+}
+
 /// CR 608.2c + CR 608.2d + CR 117.2e: the name and disclosure must be
 /// consecutive mandatory instructions in this resolution. A possessive
 /// subject declares the spell without replacing it with a revealed card.
@@ -55400,18 +55456,9 @@ fn named_hand_reveal(clauses: &[ClauseIr]) -> bool {
     let [.., choice, reveal] = clauses else {
         return false;
     };
-    if !is_plain_effect_clause(choice)
-        || !choice.disposition.is_plain_emit()
+    if !is_mandatory_card_name_choice(choice)
         || !is_plain_clause_head(reveal)
         || !reveal.disposition.is_plain_emit()
-        || !matches!(
-            choice.parsed.effect,
-            Effect::Choose {
-                choice_type: ChoiceType::CardName { .. },
-                persist: true,
-                ..
-            }
-        )
     {
         return false;
     }
@@ -58187,7 +58234,12 @@ fn parse_effect_chain_ir_body(
         );
         let mut named_hand_guard = false;
         let (condition, text) = if condition.is_none() {
-            match leading_reveal_guard(&text, builder.clauses(), hand_or_search) {
+            match leading_reveal_guard(
+                &text,
+                builder.clauses(),
+                hand_or_search,
+                chain_pending_card_name_characteristic.as_ref(),
+            ) {
                 Ok(None) => (None, text),
                 Ok(Some(guard)) => {
                     named_hand_guard = guard.named_hand;

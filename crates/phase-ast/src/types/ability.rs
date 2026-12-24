@@ -29991,20 +29991,34 @@ pub fn reveal_hand_parks_card_choice(card_filter: &TargetFilter, choice_optional
     choice_optional || !matches!(card_filter, TargetFilter::None)
 }
 
-/// CR 701.20a–b: the entire hand is disclosed publicly, with no selection
-/// before or after the disclosure. Return the player whose hand it is.
-pub fn whole_hand_reveal_target(effect: &Effect) -> Option<&TargetFilter> {
+/// CR 701.20a: cards in a hand are disclosed publicly, with no card choice
+/// after the disclosure. The whole hand, a number of cards, or cards at random
+/// all qualify. Return the player whose hand it is.
+pub fn public_hand_reveal_target(effect: &Effect) -> Option<&TargetFilter> {
     match effect {
         Effect::RevealHand {
             target,
             card_filter: TargetFilter::None,
-            count: None,
-            selection: CardSelectionMode::Chosen,
+            count: _,
+            selection: _,
             choice_optional: false,
             reveal: true,
             cardinality,
             choice_count: None,
         } if cardinality.is_single() => Some(target),
+        _ => None,
+    }
+}
+
+/// CR 701.20a–b: the entire hand is disclosed publicly, with no selection
+/// before or after the disclosure. Return the player whose hand it is.
+pub fn whole_hand_reveal_target(effect: &Effect) -> Option<&TargetFilter> {
+    match effect {
+        Effect::RevealHand {
+            count: None,
+            selection: CardSelectionMode::Chosen,
+            ..
+        } => public_hand_reveal_target(effect),
         _ => None,
     }
 }
