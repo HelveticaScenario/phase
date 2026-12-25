@@ -1,12 +1,16 @@
-//! Chosen names are tested against just the hand disclosed in this resolution.
+//! Chosen names are tested against just the cards disclosed in this resolution.
 use crate::support::shared_card_db;
 use engine::game::combat::AttackTarget;
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
-use engine::types::ability::ChoiceType;
+use engine::types::ability::{ChoiceType, TargetRef};
 use engine::types::actions::GameAction;
 use engine::types::events::{GameEvent, PlayerActionKind};
-use engine::types::game_state::WaitingFor;
+use engine::types::game_state::{
+    CastPaymentMode, GameRng, PersistedGameState, PersistedRestoreFinalization, StackEntryKind,
+    WaitingFor,
+};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaType, ManaUnit};
 use engine::types::phase::Phase;
@@ -25,6 +29,22 @@ fn start(scenario: GameScenario) -> GameRunner {
 // action discloses the hand without an intervening priority window.
 fn name_card(runner: &mut GameRunner, name: &str, hand: &[ObjectId]) -> Vec<GameEvent> {
     runner.resolve_top();
+    let events = answer_name(runner, name);
+    assert_eq!(
+        disclosures(&events),
+        if hand.is_empty() {
+            vec![]
+        } else {
+            vec![(P1, hand)]
+        }
+    );
+    assert!(hand
+        .iter()
+        .all(|id| runner.state().objects[id].zone == Zone::Hand));
+    events
+}
+
+fn answer_name(runner: &mut GameRunner, name: &str) -> Vec<GameEvent> {
     assert!(
         matches!(
             runner.state().waiting_for,
@@ -45,18 +65,7 @@ fn name_card(runner: &mut GameRunner, name: &str, hand: &[ObjectId]) -> Vec<Game
         .unwrap()
         .events;
     let named = events.iter().position(|e| matches!(e, GameEvent::CardNamed { player_id: P0, name: answer, .. } if answer == name)).unwrap();
-    assert_eq!(
-        disclosures(&events),
-        if hand.is_empty() {
-            vec![]
-        } else {
-            vec![(P1, hand)]
-        }
-    );
     assert!(disclosures(&events[..named]).is_empty());
-    assert!(hand
-        .iter()
-        .all(|id| runner.state().objects[id].zone == Zone::Hand));
     events
 }
 
@@ -519,4 +528,642 @@ fn isperia_failed_find_shuffles_and_next_trigger_uses_new_name() {
         .all(|id| game.runner.state().objects[id].name != "Shock"));
     game.attack();
     game.resolve("Shock", None);
+}
+
+const SCROLL: &str = "Cursed Scroll";
+const MAGUS: &str = "Magus of the Scroll";
+const LOCKBOX: &str = "Diviner's Lockbox";
+const KIKI: &str = "Kiki-Jiki, Mirror Breaker";
+
+/// P0's activated `source`, `hand` as P0's whole hand, and enough mana for two
+/// activations with a two-mana response.
+struct Table {
+    runner: GameRunner,
+    source: ObjectId,
+    hand: Vec<ObjectId>,
+}
+
+impl Table {
+    fn new(source: &str, hand: &[&str]) -> Self {
+        Self::with_setup(source, hand, |_| {})
+    }
+
+    fn with_setup(source: &str, hand: &[&str], setup: impl FnOnce(&mut GameScenario)) -> Self {
+        let db = shared_card_db().unwrap();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let mana = |color| ManaUnit::new(color, ObjectId(0), false, vec![]);
+        scenario.with_mana_pool(
+            P0,
+            [vec![mana(ManaType::Red); 10], vec![mana(ManaType::Blue); 2]].concat(),
+        );
+        scenario.with_mana_pool(P1, vec![mana(ManaType::Red); 2]);
+        let source = scenario.add_real_card(P0, source, Zone::Battlefield, db);
+        let hand = hand
+            .iter()
+            .map(|name| scenario.add_real_card(P0, name, Zone::Hand, db))
+            .collect();
+        setup(&mut scenario);
+        Self {
+            runner: start(scenario),
+            source,
+            hand,
+        }
+    }
+
+    fn activate(&mut self, target: Option<TargetRef>) {
+        activate(&mut self.runner, self.source, target);
+    }
+
+    /// Skip to a later activation without playing out the turns in between.
+    fn untap(&mut self) {
+        let source = self
+            .runner
+            .state_mut()
+            .objects
+            .get_mut(&self.source)
+            .unwrap();
+        assert!(source.tapped);
+        source.tapped = false;
+    }
+
+    /// Resolve the activation, answer `name`, and return the one disclosed card.
+    fn name(&mut self, name: &str) -> Option<ObjectId> {
+        self.runner.resolve_top();
+        self.answer(name)
+    }
+
+    fn answer(&mut self, name: &str) -> Option<ObjectId> {
+        let events = answer_name(&mut self.runner, name);
+        settled(&self.runner);
+        match disclosures(&events).as_slice() {
+            [] => None,
+            [(P0, [card])] => Some(*card),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// CR 602.2b + CR 601.2c: the target is announced now. The name is not.
+fn activate(runner: &mut GameRunner, source: ObjectId, target: Option<TargetRef>) {
+    let depth = runner.state().stack.len();
+    runner
+        .act(GameAction::ActivateAbility {
+            source_id: source,
+            ability_index: 0,
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .unwrap();
+    // A sole legal target is announced without a prompt.
+    if matches!(
+        runner.state().waiting_for,
+        WaitingFor::TargetSelection { .. }
+    ) {
+        runner
+            .act(GameAction::ChooseTarget {
+                target: target.clone(),
+            })
+            .unwrap();
+    }
+    assert!(
+        matches!(
+            runner.state().waiting_for,
+            WaitingFor::Priority { player: P0 }
+        ),
+        "{:?}",
+        runner.state().waiting_for
+    );
+    assert_eq!(runner.state().stack.len(), depth + 1);
+    let entry = runner.state().stack.last().unwrap();
+    assert_eq!(entry.source_id, source);
+    let StackEntryKind::ActivatedAbility { ability, .. } = &entry.kind else {
+        panic!("{:?}", entry.kind);
+    };
+    let announced: Vec<_> = std::iter::successors(Some(&**ability), |a| a.sub_ability.as_deref())
+        .flat_map(|a| a.targets.iter().cloned())
+        .collect();
+    assert_eq!(announced, target.into_iter().collect::<Vec<_>>());
+}
+
+const FACE: Option<TargetRef> = Some(TargetRef::Player(P1));
+
+// CR 201.2a + CR 608.2c + CR 701.20a: one card is revealed however many cards
+// the hand holds, and it decides the damage.
+#[test]
+fn scroll_and_magus_match_in_a_hand_of_three() {
+    for source in [SCROLL, MAGUS] {
+        let mut table = Table::new(source, &[BOLT, BOLT, BOLT]);
+        table.activate(FACE);
+        let shown = table.name(BOLT).unwrap();
+        assert!(table.hand.contains(&shown));
+        assert_eq!(table.runner.life(P1), 18, "{source}");
+        assert_eq!(table.runner.life(P0), 20);
+        assert!(table
+            .hand
+            .iter()
+            .all(|id| table.runner.state().objects[id].zone == Zone::Hand));
+    }
+}
+
+#[test]
+fn scroll_and_magus_mismatch() {
+    for source in [SCROLL, MAGUS] {
+        let mut table = Table::new(source, &["Forest", BOLT]);
+        table.activate(FACE);
+        let shown = table.name("Shock").unwrap();
+        assert!(table.hand.contains(&shown));
+        assert_eq!(table.runner.life(P1), 20, "{source}");
+    }
+}
+
+// CR 701.20a: only the disclosed card counts, not the rest of the hand.
+#[test]
+fn scroll_reads_the_random_card_and_not_the_hand() {
+    let mut outcomes = [false; 2];
+    for seed in 0..32 {
+        let mut table = Table::new(SCROLL, &[BOLT, "Forest"]);
+        table.runner.state_mut().rng = GameRng::seed_from_u64(seed);
+        table.activate(FACE);
+        let matched = table.name(BOLT).unwrap() == table.hand[0];
+        assert_eq!(
+            table.runner.life(P1),
+            if matched { 18 } else { 20 },
+            "seed {seed}"
+        );
+        outcomes[usize::from(matched)] = true;
+    }
+    assert_eq!(outcomes, [true; 2]);
+}
+
+// Ruling: with no card in hand you still name one, reveal none, and deal no
+// damage. The earlier activation's reveal is not this one's.
+#[test]
+fn scroll_with_an_empty_hand_ignores_the_previous_reveal() {
+    let mut table = Table::new(SCROLL, &[BOLT]);
+    let bolt = table.hand[0];
+    table.activate(FACE);
+    assert_eq!(table.name(BOLT), Some(bolt));
+    assert_eq!(table.runner.life(P1), 18);
+    table.runner.cast(bolt).target_player(P1).resolve();
+    assert_eq!(table.runner.life(P1), 15);
+    assert!(table.runner.state().players[0].hand.is_empty());
+    assert!(table
+        .runner
+        .state()
+        .tracked_object_sets
+        .values()
+        .any(|set| set.as_slice() == [bolt]));
+    table.untap();
+    table.activate(FACE);
+    assert_eq!(table.name(BOLT), None);
+    assert_eq!(table.runner.life(P1), 15);
+}
+
+// CR 601.2c + CR 602.2b: the damage goes to the creature announced on
+// activation, not to the revealed card or a later choice.
+#[test]
+fn scroll_damages_the_announced_creature() {
+    let mut angel = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT], |scenario| {
+        let db = shared_card_db().unwrap();
+        angel = Some(scenario.add_real_card(P1, "Serra Angel", Zone::Battlefield, db));
+    });
+    let angel = angel.unwrap();
+    table.activate(Some(TargetRef::Object(angel)));
+    assert_eq!(table.name(BOLT), Some(table.hand[0]));
+    assert_eq!(
+        table.runner.state().objects[&angel].damage_marked(Reader::Outside),
+        2
+    );
+    assert_eq!(table.runner.life(P1), 20);
+}
+
+// CR 608.2b: with its only target gone, the ability doesn't resolve.
+#[test]
+fn scroll_with_an_illegal_target_does_not_resolve() {
+    let mut angel = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT, "Unsummon"], |scenario| {
+        let db = shared_card_db().unwrap();
+        angel = Some(scenario.add_real_card(P1, "Serra Angel", Zone::Battlefield, db));
+    });
+    let angel = angel.unwrap();
+    table.activate(Some(TargetRef::Object(angel)));
+    let unsummon = table.hand[1];
+    table.runner.cast(unsummon).target_object(angel).commit();
+    table.runner.resolve_top();
+    assert_eq!(table.runner.state().objects[&angel].zone, Zone::Hand);
+    assert_eq!(table.runner.state().stack.len(), 1);
+    table.runner.resolve_top();
+    settled(&table.runner);
+    assert!(table
+        .runner
+        .state()
+        .named_card_name_this_resolution
+        .is_none());
+    assert_eq!(table.runner.life(P0), 20);
+    assert_eq!(table.runner.life(P1), 20);
+}
+
+// CR 113.7a: destroying the source doesn't affect the activated ability.
+// CR 609.3: Diviner's Lockbox can't be sacrificed then, but its cards are drawn.
+#[test]
+fn a_destroyed_source_still_finishes_its_ability() {
+    let mut scroll = Table::new(SCROLL, &[BOLT, "Shatter"]);
+    scroll.activate(FACE);
+    shatter_source(&mut scroll);
+    assert_eq!(scroll.name(BOLT), Some(scroll.hand[0]));
+    assert_eq!(scroll.runner.life(P1), 18);
+
+    let mut lockbox = Table::with_setup(LOCKBOX, &["Shatter"], stack_library);
+    lockbox.activate(None);
+    shatter_source(&mut lockbox);
+    assert!(lockbox.name("Island").is_some());
+    assert_eq!(lockbox.runner.state().players[0].hand.len(), 3);
+}
+
+fn shatter_source(table: &mut Table) {
+    let shatter = *table.hand.last().unwrap();
+    table
+        .runner
+        .cast(shatter)
+        .target_object(table.source)
+        .commit();
+    table.runner.resolve_top();
+    assert_eq!(
+        table.runner.state().objects[&table.source].zone,
+        Zone::Graveyard
+    );
+    assert_eq!(table.runner.state().stack.len(), 1);
+}
+
+// CR 400.7 + CR 707.2: the revealed card has its own name in hand, not the
+// name it copied on the battlefield.
+#[test]
+fn scroll_reveals_a_returned_clone_by_its_own_name() {
+    for (name, life) in [("Clone", 18), ("Grizzly Bears", 20)] {
+        let mut bears = None;
+        let mut table = Table::with_setup(SCROLL, &["Clone", "Unsummon"], |scenario| {
+            let db = shared_card_db().unwrap();
+            bears = Some(scenario.add_real_card(P1, "Grizzly Bears", Zone::Battlefield, db));
+        });
+        let [clone, unsummon] = table.hand[..] else {
+            unreachable!()
+        };
+        table
+            .runner
+            .cast(clone)
+            .replacement_choice(0)
+            .copy_target(bears.unwrap())
+            .resolve();
+        assert_eq!(table.runner.state().objects[&clone].name, "Grizzly Bears");
+        table.runner.cast(unsummon).target_object(clone).resolve();
+        assert_eq!(table.runner.state().objects[&clone].zone, Zone::Hand);
+        table.activate(FACE);
+        assert_eq!(table.name(name), Some(clone));
+        assert_eq!(table.runner.life(P1), life, "{name}");
+    }
+}
+
+// CR 608.2d: each resolution uses the name announced in it.
+#[test]
+fn scroll_second_activation_uses_the_new_name() {
+    let mut table = Table::new(SCROLL, &[BOLT]);
+    table.activate(FACE);
+    assert_eq!(table.name(BOLT), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+    table.untap();
+    table.activate(FACE);
+    assert_eq!(table.name("Shock"), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+}
+
+fn stack_library(scenario: &mut GameScenario) {
+    scenario.with_library_top(P0, &["Island", "Forest", "Forest", "Forest"]);
+}
+
+// CR 701.21a + ruling: the named top card is among the three cards drawn.
+#[test]
+fn lockbox_match_sacrifices_and_draws_three() {
+    let mut table = Table::with_setup(LOCKBOX, &[], stack_library);
+    let library = table.runner.state().players[0].library.clone();
+    table.activate(None);
+    assert_eq!(table.name("Island"), Some(library[0]));
+    let state = table.runner.state();
+    assert_eq!(state.objects[&table.source].zone, Zone::Graveyard);
+    assert_eq!(state.players[0].hand.len(), 3);
+    assert!(state.players[0].hand.contains(&library[0]));
+    assert_eq!(state.players[0].library.len(), 1);
+}
+
+// Ruling: on a mismatch the card remains on top of the library.
+#[test]
+fn lockbox_mismatch_leaves_everything_in_place() {
+    let mut table = Table::with_setup(LOCKBOX, &[], stack_library);
+    let library = table.runner.state().players[0].library.clone();
+    table.activate(None);
+    assert_eq!(table.name("Forest"), Some(library[0]));
+    let state = table.runner.state();
+    assert_eq!(state.objects[&table.source].zone, Zone::Battlefield);
+    assert!(state.players[0].hand.is_empty());
+    assert_eq!(state.players[0].library, library);
+}
+
+#[test]
+fn lockbox_with_an_empty_library_draws_nothing() {
+    let mut table = Table::new(LOCKBOX, &[]);
+    assert!(table.runner.state().players[0].library.is_empty());
+    table.activate(None);
+    assert_eq!(table.name("Island"), None);
+    let state = table.runner.state();
+    assert_eq!(state.objects[&table.source].zone, Zone::Battlefield);
+    assert!(!state.players[0].is_eliminated);
+}
+
+// CR 307.5 + CR 602.5d: Cursed Scroll can be activated in the opponent's main
+// phase. Diviner's Lockbox can't.
+#[test]
+fn lockbox_activates_only_as_a_sorcery() {
+    let activation = |source_id| GameAction::ActivateAbility {
+        source_id,
+        ability_index: 0,
+        payment_mode: CastPaymentMode::Auto,
+    };
+    for (source, legal) in [(LOCKBOX, false), (SCROLL, true)] {
+        let mut table = Table::with_setup(source, &[BOLT], stack_library);
+        table.runner.state_mut().active_player = P1;
+        table.runner.state_mut().priority_player = P1;
+        table.runner.state_mut().waiting_for = WaitingFor::Priority { player: P1 };
+        table.runner.act(GameAction::PassPriority).unwrap();
+        assert!(matches!(
+            table.runner.state().waiting_for,
+            WaitingFor::Priority { player: P0 }
+        ));
+        let result = table.runner.act(activation(table.source));
+        assert_eq!(result.is_ok(), legal, "{source}: {result:?}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AtPrompt {
+    Answer,
+    SaveAndLoad,
+}
+
+// CR 113.7a + CR 608.2d + CR 704.5d: the token has ceased to exist when its
+// ability resolves. The name announced then still decides the damage.
+#[test]
+fn a_ceased_magus_token_still_uses_the_announced_name() {
+    for (name, life, at_prompt) in [
+        (BOLT, 18, AtPrompt::Answer),
+        ("Forest", 20, AtPrompt::Answer),
+        (BOLT, 18, AtPrompt::SaveAndLoad),
+    ] {
+        let db = shared_card_db().unwrap();
+        let (mut magus, mut shock) = (None, None);
+        let mut table = Table::with_setup(KIKI, &[BOLT], |scenario| {
+            magus = Some(scenario.add_real_card(P0, MAGUS, Zone::Battlefield, db));
+            shock = Some(scenario.add_real_card(P1, "Shock", Zone::Hand, db));
+        });
+        table.activate(magus.map(TargetRef::Object));
+        table.runner.advance_until_stack_empty();
+        let state = table.runner.state();
+        let token = *state
+            .battlefield
+            .iter()
+            .find(|id| state.objects[id].is_token)
+            .unwrap();
+        assert_eq!(state.objects[&token].name, MAGUS);
+
+        activate(&mut table.runner, token, FACE);
+        table.runner.act(GameAction::PassPriority).unwrap();
+        table
+            .runner
+            .cast(shock.unwrap())
+            .target_object(token)
+            .commit();
+        table.runner.resolve_top();
+        assert!(!table.runner.state().objects.contains_key(&token));
+        assert_eq!(table.runner.state().stack.len(), 1);
+
+        table.runner.resolve_top();
+        if at_prompt == AtPrompt::SaveAndLoad {
+            let saved = PersistedGameState::capture(table.runner.state().clone());
+            let mut loaded =
+                serde_json::from_value::<PersistedGameState>(serde_json::to_value(&saved).unwrap())
+                    .unwrap()
+                    .prepare_for_restore(PersistedRestoreFinalization::DeferUntilRehydrated)
+                    .unwrap()
+                    .finalize_after_rehydration(|_| Ok(()))
+                    .unwrap();
+            loaded.all_card_names = db.card_names();
+            table.runner = GameRunner::from_state(loaded);
+        }
+        assert_eq!(table.answer(name), Some(table.hand[0]));
+        assert_eq!(table.runner.life(P1), life, "{name}");
+    }
+}
+
+// CR 113.7a + CR 400.7: the ability finishes after its source has left and
+// returned as a new object. The new Diviner's Lockbox is not the one sacrificed.
+#[test]
+fn a_returned_source_is_a_new_object_to_the_earlier_ability() {
+    fn flicker_source(source: &str, hand: &[&str]) -> Table {
+        let mut land = None;
+        let mut table = Table::with_setup(source, hand, |scenario| {
+            stack_library(scenario);
+            let db = shared_card_db().unwrap();
+            land = Some(scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db));
+        });
+        let before = table.runner.state().objects[&table.source].incarnation;
+        table.activate((source == SCROLL).then_some(TargetRef::Player(P1)));
+        let flicker = *table.hand.last().unwrap();
+        table
+            .runner
+            .cast(flicker)
+            .target_objects(&[table.source, land.unwrap()])
+            .commit();
+        table.runner.resolve_top();
+        let returned = &table.runner.state().objects[&table.source];
+        assert_eq!(returned.zone, Zone::Battlefield);
+        assert_ne!(returned.incarnation, before);
+        assert_eq!(table.runner.state().stack.len(), 1);
+        table
+    }
+
+    for (name, life) in [(BOLT, 18), ("Forest", 20)] {
+        let mut scroll = flicker_source(SCROLL, &[BOLT, "Ghostly Flicker"]);
+        assert_eq!(scroll.name(name), Some(scroll.hand[0]));
+        assert_eq!(scroll.runner.life(P1), life, "{name}");
+    }
+
+    let mut lockbox = flicker_source(LOCKBOX, &["Ghostly Flicker"]);
+    assert!(lockbox.name("Island").is_some());
+    let state = lockbox.runner.state();
+    assert_eq!(state.objects[&lockbox.source].zone, Zone::Battlefield);
+    assert_eq!(state.players[0].hand.len(), 3);
+}
+
+/// Word of Seizing in P1's hand, with the mana to cast it.
+fn word_of_seizing(scenario: &mut GameScenario) -> ObjectId {
+    let red = ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]);
+    scenario.with_mana_pool(P1, vec![red; 5]);
+    let db = shared_card_db().unwrap();
+    scenario.add_real_card(P1, "Word of Seizing", Zone::Hand, db)
+}
+
+/// P1 takes the source of the waiting ability.
+fn seize_source(table: &mut Table, word: ObjectId) {
+    table.runner.act(GameAction::PassPriority).unwrap();
+    table.runner.cast(word).target_object(table.source).commit();
+    table.runner.resolve_top();
+    assert_eq!(table.runner.state().objects[&table.source].controller, P1);
+    assert_eq!(table.runner.state().stack.len(), 1);
+}
+
+// CR 701.21a: a player can't sacrifice a permanent they don't control. The
+// ability's controller still draws (CR 609.3).
+#[test]
+fn a_lockbox_taken_by_an_opponent_is_not_sacrificed() {
+    let mut word = None;
+    let mut table = Table::with_setup(LOCKBOX, &[], |scenario| {
+        stack_library(scenario);
+        word = Some(word_of_seizing(scenario));
+    });
+    table.activate(None);
+    seize_source(&mut table, word.unwrap());
+    assert!(table.name("Island").is_some());
+    let state = table.runner.state();
+    assert_eq!(state.objects[&table.source].zone, Zone::Battlefield);
+    assert_eq!(state.players[0].hand.len(), 3);
+    assert!(state.players[1].hand.is_empty());
+}
+
+// CR 405.5 + CR 608.2d: two activations waiting on the stack each announce
+// their own name when they resolve.
+#[test]
+fn scroll_untapped_in_response_names_a_card_for_each_activation() {
+    let mut key = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT], |scenario| {
+        let db = shared_card_db().unwrap();
+        key = Some(scenario.add_real_card(P0, "Voltaic Key", Zone::Battlefield, db));
+    });
+    table.activate(FACE);
+    let scroll = table.source;
+    activate(
+        &mut table.runner,
+        key.unwrap(),
+        Some(TargetRef::Object(scroll)),
+    );
+    table.runner.resolve_top();
+    table.activate(FACE);
+    assert_eq!(table.runner.state().stack.len(), 2);
+
+    table.runner.resolve_top();
+    answer_name(&mut table.runner, BOLT);
+    assert_eq!(table.runner.life(P1), 18);
+    assert_eq!(table.runner.state().stack.len(), 1);
+    assert_eq!(table.name("Shock"), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+}
+
+// CR 709.4a: a split card in hand has both halves' names.
+#[test]
+fn scroll_matches_either_half_of_a_split_card() {
+    for name in ["Fire", "Ice"] {
+        let mut table = Table::new(SCROLL, &["Fire"]);
+        table.activate(FACE);
+        assert_eq!(table.name(name), Some(table.hand[0]));
+        assert_eq!(table.runner.life(P1), 18, "{name}");
+    }
+}
+
+// CR 701.20a: "your hand" is the activating player's, whoever controls the
+// source when the ability resolves.
+#[test]
+fn a_scroll_taken_by_an_opponent_still_reveals_its_activators_hand() {
+    let mut word = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT], |scenario| {
+        word = Some(word_of_seizing(scenario));
+    });
+    table.activate(FACE);
+    seize_source(&mut table, word.unwrap());
+    assert_eq!(table.name(BOLT), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+    assert_eq!(table.runner.life(P0), 20);
+}
+
+// CR 113.7a + CR 702.15c: the damage of a source that has died has lifelink if
+// that source last had it.
+#[test]
+fn a_dead_magus_deals_damage_as_it_last_existed() {
+    for (equipped, life) in [(true, 22), (false, 20)] {
+        let (mut collar, mut shock) = (None, None);
+        let mut table = Table::with_setup(MAGUS, &[BOLT], |scenario| {
+            let db = shared_card_db().unwrap();
+            collar = Some(scenario.add_real_card(P0, "Basilisk Collar", Zone::Battlefield, db));
+            shock = Some(scenario.add_real_card(P1, "Shock", Zone::Hand, db));
+        });
+        let magus = table.source;
+        if equipped {
+            activate(
+                &mut table.runner,
+                collar.unwrap(),
+                Some(TargetRef::Object(magus)),
+            );
+            table.runner.advance_until_stack_empty();
+        }
+        table.activate(FACE);
+        table.runner.act(GameAction::PassPriority).unwrap();
+        table
+            .runner
+            .cast(shock.unwrap())
+            .target_object(magus)
+            .commit();
+        table.runner.resolve_top();
+        assert_eq!(table.runner.state().objects[&magus].zone, Zone::Graveyard);
+        assert_eq!(table.name(BOLT), Some(table.hand[0]));
+        assert_eq!(table.runner.life(P1), 18);
+        assert_eq!(table.runner.life(P0), life, "equipped: {equipped}");
+    }
+}
+
+// CR 113.7a + CR 608.2d + CR 704.5d: the token is exiled as a cost and has
+// ceased to exist before its ability resolves.
+#[test]
+fn a_ceased_stone_brain_token_searches_for_the_announced_name() {
+    let (mut brain, mut bolt) = (None, None);
+    let mut table = Table::with_setup("Cogwork Assembler", &[], |scenario| {
+        let db = shared_card_db().unwrap();
+        brain = Some(scenario.add_real_card(P1, "The Stone Brain", Zone::Battlefield, db));
+        bolt = Some(scenario.add_real_card(P1, BOLT, Zone::Hand, db));
+        scenario.add_real_card(P1, "Shock", Zone::Hand, db);
+        scenario.with_library_top(P1, &["Island"]);
+    });
+    table.activate(brain.map(TargetRef::Object));
+    table.runner.advance_until_stack_empty();
+    let state = table.runner.state();
+    let token = *state
+        .battlefield
+        .iter()
+        .find(|id| state.objects[id].is_token)
+        .unwrap();
+    assert_eq!(state.objects[&token].name, "The Stone Brain");
+
+    activate(&mut table.runner, token, FACE);
+    assert!(!table.runner.state().objects.contains_key(&token));
+    table.runner.resolve_top();
+    answer_name(&mut table.runner, BOLT);
+    let found = bolt.unwrap();
+    assert!(
+        matches!(&table.runner.state().waiting_for,
+            WaitingFor::SearchChoice { player: P0, cards, .. } if cards == &[found]),
+        "{:?}",
+        table.runner.state().waiting_for
+    );
+    table
+        .runner
+        .act(GameAction::SelectCards { cards: vec![found] })
+        .unwrap();
+    settled(&table.runner);
+    assert_eq!(table.runner.state().objects[&found].zone, Zone::Exile);
 }

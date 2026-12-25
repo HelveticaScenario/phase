@@ -10,6 +10,7 @@ use crate::types::events::GameEvent;
 use crate::types::game_state::{
     GameState, NamedChoiceSource, NamedChoiceSourceBinding, TriggerSourceContext, WaitingFor,
 };
+use crate::types::identifiers::ObjectIncarnationRef;
 use crate::types::mana::ManaColor;
 use crate::types::player::PlayerId;
 
@@ -719,6 +720,13 @@ pub(crate) fn named_choice_authority(
     // the prompt was raised unbound, and the answer persisted nowhere: every copy
     // token of such a permanent entered having forgotten its own entry choice.
     let context = ability.trigger_source.clone().or_else(|| {
+        // A name is carried by the ability to all of its later instructions, so
+        // it needs no object to be read from. Other answers still are read from
+        // the object stored under the source's id (Teyo, Geometric Tactician's
+        // direction; Linvala, Shield of Sea Gate's keyword).
+        if matches!(choice_type, ChoiceType::CardName { .. }) && !ability.source_is_current(state) {
+            return departed_source_context(state, ability);
+        }
         state
             .entering_or_live_object(ability.source_id)
             .map(|source| crate::game::triggers::trigger_source_context_for_latch(state, source))
@@ -732,6 +740,32 @@ pub(crate) fn named_choice_authority(
         context.map(|context| NamedChoiceSource::from_trigger_source(context, binding)),
         persist_player,
     )
+}
+
+/// The source of a resolving activated ability that is no longer the object the
+/// ability came from.
+///
+/// CR 113.7a + CR 400.7: the ability exists independently of its source, and a
+/// source that has left its zone is a different object even if it came back.
+/// Its departure record answers for it (CR 608.2h), so neither the choice nor a
+/// later "~" reaches the object now stored under its id ("sacrifice Diviner's
+/// Lockbox"). A token that its own cost moved has ceased to exist (CR 704.5d)
+/// without a further departure, so the incarnation it was announced from
+/// answers.
+fn departed_source_context(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> Option<TriggerSourceContext> {
+    [
+        ability.source_incarnation,
+        ability.announced_source_incarnation,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|incarnation| ObjectIncarnationRef::of(ability.source_id, incarnation))
+    .find_map(|source| state.incarnation_departure_record(source))
+    .and_then(|record| record.trigger_source_context())
+    .cloned()
 }
 
 /// CR 101.4 + CR 608.2d: Record the number a PLAYER chose onto that player, as
