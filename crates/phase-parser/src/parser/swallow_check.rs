@@ -9202,8 +9202,10 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
         );
     }
 
-    /// The eight detector labels that pass `None` and are measured present in the phase-base
-    /// corpus. `ActivateLimit`, `ModalDynamicMaxDropped`, `CombatHistoryRelation` and
+    /// The eight detector labels that pass `None` and have a corpus fixture in
+    /// `non_phrase_detectors_carry_no_gap`. `DamageSubjectConjunction` also fires on printed
+    /// cards but has no fixture there (see the note below).
+    /// `ActivateLimit`, `ModalDynamicMaxDropped`, `CombatHistoryRelation` and
     /// `CastManaSourceQualifier` are deliberately absent: none has a corpus warning.
     /// Every printed `CombatHistoryRelation` clause is represented or fails closed,
     /// its filter-subject form included; all three `CastManaSourceQualifier` clauses
@@ -9310,7 +9312,7 @@ For              each kind of counter on Blue, Loyal Raptor, each other Dinosaur
                 .iter()
                 .map(|d| (*d).to_string())
                 .collect::<BTreeSet<_>>(),
-            "observed non-phrase detector set differs from the corpus-measured eight; \
+            "observed non-phrase detector set differs from the expected eight; \
              observed = {observed:?}"
         );
 
