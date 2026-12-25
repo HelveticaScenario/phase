@@ -962,3 +962,208 @@ fn a_ceased_magus_token_still_uses_the_announced_name() {
         assert_eq!(table.runner.life(P1), life, "{name}");
     }
 }
+
+// CR 113.7a + CR 400.7: the ability finishes after its source has left and
+// returned as a new object. The new Diviner's Lockbox is not the one sacrificed.
+#[test]
+fn a_returned_source_is_a_new_object_to_the_earlier_ability() {
+    fn flicker_source(source: &str, hand: &[&str]) -> Table {
+        let mut land = None;
+        let mut table = Table::with_setup(source, hand, |scenario| {
+            stack_library(scenario);
+            let db = shared_card_db().unwrap();
+            land = Some(scenario.add_real_card(P0, "Mountain", Zone::Battlefield, db));
+        });
+        let before = table.runner.state().objects[&table.source].incarnation;
+        table.activate((source == SCROLL).then_some(TargetRef::Player(P1)));
+        let flicker = *table.hand.last().unwrap();
+        table
+            .runner
+            .cast(flicker)
+            .target_objects(&[table.source, land.unwrap()])
+            .commit();
+        table.runner.resolve_top();
+        let returned = &table.runner.state().objects[&table.source];
+        assert_eq!(returned.zone, Zone::Battlefield);
+        assert_ne!(returned.incarnation, before);
+        assert_eq!(table.runner.state().stack.len(), 1);
+        table
+    }
+
+    for (name, life) in [(BOLT, 18), ("Forest", 20)] {
+        let mut scroll = flicker_source(SCROLL, &[BOLT, "Ghostly Flicker"]);
+        assert_eq!(scroll.name(name), Some(scroll.hand[0]));
+        assert_eq!(scroll.runner.life(P1), life, "{name}");
+    }
+
+    let mut lockbox = flicker_source(LOCKBOX, &["Ghostly Flicker"]);
+    assert!(lockbox.name("Island").is_some());
+    let state = lockbox.runner.state();
+    assert_eq!(state.objects[&lockbox.source].zone, Zone::Battlefield);
+    assert_eq!(state.players[0].hand.len(), 3);
+}
+
+/// Word of Seizing in P1's hand, with the mana to cast it.
+fn word_of_seizing(scenario: &mut GameScenario) -> ObjectId {
+    let red = ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]);
+    scenario.with_mana_pool(P1, vec![red; 5]);
+    let db = shared_card_db().unwrap();
+    scenario.add_real_card(P1, "Word of Seizing", Zone::Hand, db)
+}
+
+/// P1 takes the source of the waiting ability.
+fn seize_source(table: &mut Table, word: ObjectId) {
+    table.runner.act(GameAction::PassPriority).unwrap();
+    table.runner.cast(word).target_object(table.source).commit();
+    table.runner.resolve_top();
+    assert_eq!(table.runner.state().objects[&table.source].controller, P1);
+    assert_eq!(table.runner.state().stack.len(), 1);
+}
+
+// CR 701.21a: a player can't sacrifice a permanent they don't control. The
+// ability's controller still draws (CR 609.3).
+#[test]
+fn a_lockbox_taken_by_an_opponent_is_not_sacrificed() {
+    let mut word = None;
+    let mut table = Table::with_setup(LOCKBOX, &[], |scenario| {
+        stack_library(scenario);
+        word = Some(word_of_seizing(scenario));
+    });
+    table.activate(None);
+    seize_source(&mut table, word.unwrap());
+    assert!(table.name("Island").is_some());
+    let state = table.runner.state();
+    assert_eq!(state.objects[&table.source].zone, Zone::Battlefield);
+    assert_eq!(state.players[0].hand.len(), 3);
+    assert!(state.players[1].hand.is_empty());
+}
+
+// CR 405.5 + CR 608.2d: two activations waiting on the stack each announce
+// their own name when they resolve.
+#[test]
+fn scroll_untapped_in_response_names_a_card_for_each_activation() {
+    let mut key = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT], |scenario| {
+        let db = shared_card_db().unwrap();
+        key = Some(scenario.add_real_card(P0, "Voltaic Key", Zone::Battlefield, db));
+    });
+    table.activate(FACE);
+    let scroll = table.source;
+    activate(
+        &mut table.runner,
+        key.unwrap(),
+        Some(TargetRef::Object(scroll)),
+    );
+    table.runner.resolve_top();
+    table.activate(FACE);
+    assert_eq!(table.runner.state().stack.len(), 2);
+
+    table.runner.resolve_top();
+    answer_name(&mut table.runner, BOLT);
+    assert_eq!(table.runner.life(P1), 18);
+    assert_eq!(table.runner.state().stack.len(), 1);
+    assert_eq!(table.name("Shock"), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+}
+
+// CR 709.4a: a split card in hand has both halves' names.
+#[test]
+fn scroll_matches_either_half_of_a_split_card() {
+    for name in ["Fire", "Ice"] {
+        let mut table = Table::new(SCROLL, &["Fire"]);
+        table.activate(FACE);
+        assert_eq!(table.name(name), Some(table.hand[0]));
+        assert_eq!(table.runner.life(P1), 18, "{name}");
+    }
+}
+
+// CR 701.20a: "your hand" is the activating player's, whoever controls the
+// source when the ability resolves.
+#[test]
+fn a_scroll_taken_by_an_opponent_still_reveals_its_activators_hand() {
+    let mut word = None;
+    let mut table = Table::with_setup(SCROLL, &[BOLT], |scenario| {
+        word = Some(word_of_seizing(scenario));
+    });
+    table.activate(FACE);
+    seize_source(&mut table, word.unwrap());
+    assert_eq!(table.name(BOLT), Some(table.hand[0]));
+    assert_eq!(table.runner.life(P1), 18);
+    assert_eq!(table.runner.life(P0), 20);
+}
+
+// CR 113.7a + CR 702.15c: the damage of a source that has died has lifelink if
+// that source last had it.
+#[test]
+fn a_dead_magus_deals_damage_as_it_last_existed() {
+    for (equipped, life) in [(true, 22), (false, 20)] {
+        let (mut collar, mut shock) = (None, None);
+        let mut table = Table::with_setup(MAGUS, &[BOLT], |scenario| {
+            let db = shared_card_db().unwrap();
+            collar = Some(scenario.add_real_card(P0, "Basilisk Collar", Zone::Battlefield, db));
+            shock = Some(scenario.add_real_card(P1, "Shock", Zone::Hand, db));
+        });
+        let magus = table.source;
+        if equipped {
+            activate(
+                &mut table.runner,
+                collar.unwrap(),
+                Some(TargetRef::Object(magus)),
+            );
+            table.runner.advance_until_stack_empty();
+        }
+        table.activate(FACE);
+        table.runner.act(GameAction::PassPriority).unwrap();
+        table
+            .runner
+            .cast(shock.unwrap())
+            .target_object(magus)
+            .commit();
+        table.runner.resolve_top();
+        assert_eq!(table.runner.state().objects[&magus].zone, Zone::Graveyard);
+        assert_eq!(table.name(BOLT), Some(table.hand[0]));
+        assert_eq!(table.runner.life(P1), 18);
+        assert_eq!(table.runner.life(P0), life, "equipped: {equipped}");
+    }
+}
+
+// CR 113.7a + CR 608.2d + CR 704.5d: the token is exiled as a cost and has
+// ceased to exist before its ability resolves.
+#[test]
+fn a_ceased_stone_brain_token_searches_for_the_announced_name() {
+    let (mut brain, mut bolt) = (None, None);
+    let mut table = Table::with_setup("Cogwork Assembler", &[], |scenario| {
+        let db = shared_card_db().unwrap();
+        brain = Some(scenario.add_real_card(P1, "The Stone Brain", Zone::Battlefield, db));
+        bolt = Some(scenario.add_real_card(P1, BOLT, Zone::Hand, db));
+        scenario.add_real_card(P1, "Shock", Zone::Hand, db);
+        scenario.with_library_top(P1, &["Island"]);
+    });
+    table.activate(brain.map(TargetRef::Object));
+    table.runner.advance_until_stack_empty();
+    let state = table.runner.state();
+    let token = *state
+        .battlefield
+        .iter()
+        .find(|id| state.objects[id].is_token)
+        .unwrap();
+    assert_eq!(state.objects[&token].name, "The Stone Brain");
+
+    activate(&mut table.runner, token, FACE);
+    assert!(!table.runner.state().objects.contains_key(&token));
+    table.runner.resolve_top();
+    answer_name(&mut table.runner, BOLT);
+    let found = bolt.unwrap();
+    assert!(
+        matches!(&table.runner.state().waiting_for,
+            WaitingFor::SearchChoice { player: P0, cards, .. } if cards == &[found]),
+        "{:?}",
+        table.runner.state().waiting_for
+    );
+    table
+        .runner
+        .act(GameAction::SelectCards { cards: vec![found] })
+        .unwrap();
+    settled(&table.runner);
+    assert_eq!(table.runner.state().objects[&found].zone, Zone::Exile);
+}

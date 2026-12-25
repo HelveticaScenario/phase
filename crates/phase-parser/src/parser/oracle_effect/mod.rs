@@ -55348,7 +55348,8 @@ fn is_search_result_delivery(body: &ParsedEffectClause) -> bool {
 struct LeadingRevealGuard {
     gate: AbilityCondition,
     body: String,
-    named_hand: bool,
+    /// The gate reads the revealed set, which a search in the body would replace.
+    reads_revealed_set: bool,
 }
 
 /// A recognized outcome check whose producer is not proven.
@@ -55371,7 +55372,7 @@ fn leading_reveal_guard(
             Ok(Some(LeadingRevealGuard {
                 gate,
                 body,
-                named_hand: true,
+                reads_revealed_set: true,
             }))
         } else {
             Err(UnboundRevealGuard)
@@ -55395,8 +55396,8 @@ fn leading_reveal_guard(
     let Some((gate, body)) = guard else {
         return Ok(None);
     };
-    let named_hand = matches!(gate, AbilityCondition::QuantityCheck { .. });
-    let bound = if named_hand {
+    let reads_revealed_set = matches!(gate, AbilityCondition::QuantityCheck { .. });
+    let bound = if reads_revealed_set {
         named_hand_reveal(clauses)
     } else if hand_or_search {
         return Ok(None);
@@ -55407,7 +55408,7 @@ fn leading_reveal_guard(
         Ok(Some(LeadingRevealGuard {
             gate,
             body,
-            named_hand,
+            reads_revealed_set,
         }))
     } else {
         Err(UnboundRevealGuard)
@@ -58247,7 +58248,7 @@ fn parse_effect_chain_ir_body(
             builder.clauses().last().map(|c| &c.parsed.effect),
             Some(Effect::RevealHand { .. } | Effect::SearchLibrary { .. })
         );
-        let mut named_hand_guard = false;
+        let mut guard_reads_revealed_set = false;
         let (condition, text) = if condition.is_none() {
             match leading_reveal_guard(
                 &text,
@@ -58257,7 +58258,7 @@ fn parse_effect_chain_ir_body(
             ) {
                 Ok(None) => (None, text),
                 Ok(Some(guard)) => {
-                    named_hand_guard = guard.named_hand;
+                    guard_reads_revealed_set = guard.reads_revealed_set;
                     (Some(guard.gate), guard.body)
                 }
                 Err(UnboundRevealGuard) => {
@@ -59074,9 +59075,9 @@ fn parse_effect_chain_ir_body(
                     }
                 }
                 // CR 701.23a + CR 701.23b + CR 701.24a: even a search
-                // finding nothing shuffles. Test the hand once, before the
+                // finding nothing shuffles. Test the revealed set once, before the
                 // search can replace it with the found population.
-                let dependent_shuffle = named_hand_guard
+                let dependent_shuffle = guard_reads_revealed_set
                     && body_ir.clauses.len() == 2
                     && search_closed_by_shuffle(&body_ir.clauses, 1) == Some(0);
                 for (index, clause) in body_ir.clauses.iter_mut().enumerate() {
